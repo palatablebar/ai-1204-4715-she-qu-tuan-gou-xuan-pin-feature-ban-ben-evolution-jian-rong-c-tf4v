@@ -1,4 +1,4 @@
-"""Service facade for guarding cached feature matrices against version, parameter, and TTL drift."""
+"""Service facade for guarding cached feature matrices against version, parameter, pool, and TTL drift."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from grocery_feat_mesh.transform_migrator.contracts import MigrationBundle
 
 
 class StalenessGuardService:
-    """Enforces TTL and version/transform-hash consistency over SQLite-backed feature snapshots."""
+    """Enforces TTL and version/transform/reference/pool consistency over SQLite snapshots."""
 
     def __init__(self, vault: MeshVault, policy: CachePolicy | None = None) -> None:
         self._vault = vault
@@ -39,9 +39,18 @@ class StalenessGuardService:
         transform_digest: str,
         as_of: str,
         now_epoch: float | None = None,
+        candidate_set_fingerprint: str = "",
+        region: str = "",
+        reference_stats_digest: str = "",
     ) -> SnapshotFreshnessResult:
         now = time.time() if now_epoch is None else float(now_epoch)
-        cache_key = build_slot_cache_key(captain_id, contract.contract_id, as_of)
+        cache_key = build_slot_cache_key(
+            captain_id,
+            contract.contract_id,
+            as_of,
+            candidate_set_fingerprint=candidate_set_fingerprint,
+            region=region,
+        )
         cached = self._vault.get_feature_cache(cache_key)
         return evaluate_snapshot_freshness(
             cache_key=cache_key,
@@ -50,6 +59,9 @@ class StalenessGuardService:
             expected_transform_digest=transform_digest,
             now_epoch=now,
             policy=self._policy,
+            expected_reference_digest=reference_stats_digest,
+            expected_candidate_fingerprint=candidate_set_fingerprint,
+            expected_region=region,
         )
 
     def get_or_recompute_matrix(
@@ -60,9 +72,18 @@ class StalenessGuardService:
         as_of: str,
         recompute_fn: Callable[[], MigrationBundle],
         now_epoch: float | None = None,
+        candidate_set_fingerprint: str = "",
+        region: str = "",
+        reference_stats_digest: str = "",
     ) -> GuardedMatrixEnvelope:
         now = time.time() if now_epoch is None else float(now_epoch)
-        cache_key = build_slot_cache_key(captain_id, contract.contract_id, as_of)
+        cache_key = build_slot_cache_key(
+            captain_id,
+            contract.contract_id,
+            as_of,
+            candidate_set_fingerprint=candidate_set_fingerprint,
+            region=region,
+        )
         cached = self._vault.get_feature_cache(cache_key)
         freshness = evaluate_snapshot_freshness(
             cache_key=cache_key,
@@ -71,6 +92,9 @@ class StalenessGuardService:
             expected_transform_digest=transform_digest,
             now_epoch=now,
             policy=self._policy,
+            expected_reference_digest=reference_stats_digest,
+            expected_candidate_fingerprint=candidate_set_fingerprint,
+            expected_region=region,
         )
 
         if freshness.is_fresh and cached is not None:
@@ -83,6 +107,9 @@ class StalenessGuardService:
                 bundle=bundle,
                 age_seconds=freshness.age_seconds,
                 freshness=freshness,
+                candidate_set_fingerprint=candidate_set_fingerprint,
+                region=region,
+                reference_stats_digest=reference_stats_digest,
             )
 
         fresh_bundle = recompute_fn()
@@ -105,6 +132,9 @@ class StalenessGuardService:
                 "schema_version": contract.schema_version,
                 "schema_fingerprint": contract.schema_fingerprint,
                 "transform_digest": transform_digest,
+                "reference_stats_digest": reference_stats_digest,
+                "candidate_set_fingerprint": candidate_set_fingerprint,
+                "region": region,
                 "as_of": as_of,
                 "payload": fresh_bundle.to_dict(),
                 "created_epoch": now,
@@ -125,20 +155,31 @@ class StalenessGuardService:
             bundle=fresh_bundle,
             age_seconds=0.0,
             freshness=freshness,
+            candidate_set_fingerprint=candidate_set_fingerprint,
+            region=region,
+            reference_stats_digest=reference_stats_digest,
         )
 
     def invalidate_stale_entries(
         self,
         contract: FeatureContractVersion,
         active_transform_digest: str,
+        active_reference_digest: str | None = None,
     ) -> int:
         return self._vault.invalidate_cache_by_contract(
             contract_id=contract.contract_id,
             keep_schema_version=contract.schema_version,
             keep_transform_digest=active_transform_digest,
+            keep_reference_digest=active_reference_digest,
         )
 
+    def invalidate_on_reference_change(self, stale_reference_digest: str) -> int:
+        return self._vault.invalidate_cache_by_reference_digest(stale_reference_digest)
+
     def current_signature(
-        self, contract: FeatureContractVersion, transform_digest: str
+        self,
+        contract: FeatureContractVersion,
+        transform_digest: str,
+        reference_stats_digest: str = "",
     ) -> str:
-        return build_versioned_signature(contract, transform_digest)
+        return build_versioned_signature(contract, transform_digest, reference_stats_digest)

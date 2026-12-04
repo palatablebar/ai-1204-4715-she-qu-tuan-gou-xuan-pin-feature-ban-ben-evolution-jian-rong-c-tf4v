@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS feature_cache (
     schema_version TEXT NOT NULL,
     schema_fingerprint TEXT NOT NULL,
     transform_digest TEXT NOT NULL,
+    reference_stats_digest TEXT NOT NULL DEFAULT '',
+    candidate_set_fingerprint TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
     as_of TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_epoch REAL NOT NULL,
@@ -76,6 +79,23 @@ CREATE TABLE IF NOT EXISTS feature_cache (
 
 CREATE INDEX IF NOT EXISTS idx_feature_cache_captain
     ON feature_cache (captain_id, contract_id);
+
+CREATE TABLE IF NOT EXISTS reference_stats_registry (
+    stats_key TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    region TEXT NOT NULL,
+    stats_version INTEGER NOT NULL,
+    stats_digest TEXT NOT NULL,
+    sample_size INTEGER NOT NULL DEFAULT 0,
+    source_note TEXT NOT NULL DEFAULT '',
+    stats_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (stats_key, stats_version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reference_stats_lookup
+    ON reference_stats_registry (contract_id, schema_version, region, stats_version);
 
 CREATE TABLE IF NOT EXISTS cushion_switches (
     switch_key TEXT PRIMARY KEY,
@@ -104,6 +124,9 @@ CREATE TABLE IF NOT EXISTS lineage_vouchers (
     schema_version TEXT NOT NULL,
     schema_fingerprint TEXT NOT NULL,
     transform_digest TEXT NOT NULL,
+    reference_stats_digest TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    candidate_set_fingerprint TEXT NOT NULL DEFAULT '',
     cache_status TEXT NOT NULL,
     serving_mode TEXT NOT NULL,
     fallback_reason TEXT NOT NULL DEFAULT '',
@@ -134,6 +157,37 @@ class MeshVault:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_DDL)
+            # Lightweight additive migration for pre-existing vault files created
+            # before candidate-set/region/reference-digest cache scoping existed.
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(feature_cache)").fetchall()
+            }
+            for column, decl in (
+                ("reference_stats_digest", "TEXT NOT NULL DEFAULT ''"),
+                ("candidate_set_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+                ("region", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if column not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE feature_cache ADD COLUMN {column} {decl}")
+            voucher_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(lineage_vouchers)").fetchall()
+            }
+            if "reference_stats_digest" not in voucher_cols:
+                self._conn.execute(
+                    "ALTER TABLE lineage_vouchers ADD COLUMN reference_stats_digest "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+            if "region" not in voucher_cols:
+                self._conn.execute(
+                    "ALTER TABLE lineage_vouchers ADD COLUMN region TEXT NOT NULL DEFAULT ''"
+                )
+            if "candidate_set_fingerprint" not in voucher_cols:
+                self._conn.execute(
+                    "ALTER TABLE lineage_vouchers ADD COLUMN candidate_set_fingerprint "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
 
     @property
     def db_path(self) -> str:
@@ -354,9 +408,10 @@ class MeshVault:
                 """
                 INSERT OR REPLACE INTO feature_cache (
                     cache_key, captain_id, contract_id, schema_version,
-                    schema_fingerprint, transform_digest, as_of,
+                    schema_fingerprint, transform_digest, reference_stats_digest,
+                    candidate_set_fingerprint, region, as_of,
                     payload_json, created_epoch, ttl_seconds, invalidated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry["cache_key"],
@@ -365,6 +420,9 @@ class MeshVault:
                     entry["schema_version"],
                     entry["schema_fingerprint"],
                     entry["transform_digest"],
+                    str(entry.get("reference_stats_digest", "")),
+                    str(entry.get("candidate_set_fingerprint", "")),
+                    str(entry.get("region", "")),
                     entry["as_of"],
                     json.dumps(entry["payload"], ensure_ascii=False, sort_keys=True),
                     float(entry["created_epoch"]),
@@ -399,18 +457,56 @@ class MeshVault:
             return [self._row_to_cache(r) for r in rows]
 
     def invalidate_cache_by_contract(
-        self, contract_id: str, keep_schema_version: str, keep_transform_digest: str
+        self,
+        contract_id: str,
+        keep_schema_version: str,
+        keep_transform_digest: str,
+        keep_reference_digest: str | None = None,
     ) -> int:
+        with self._lock:
+            if keep_reference_digest is None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE feature_cache
+                    SET invalidated = 1
+                    WHERE contract_id = ?
+                      AND invalidated = 0
+                      AND (schema_version != ? OR transform_digest != ?)
+                    """,
+                    (contract_id, keep_schema_version, keep_transform_digest),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE feature_cache
+                    SET invalidated = 1
+                    WHERE contract_id = ?
+                      AND invalidated = 0
+                      AND (
+                          schema_version != ?
+                          OR transform_digest != ?
+                          OR reference_stats_digest != ?
+                      )
+                    """,
+                    (
+                        contract_id,
+                        keep_schema_version,
+                        keep_transform_digest,
+                        keep_reference_digest,
+                    ),
+                )
+            return int(cur.rowcount)
+
+    def invalidate_cache_by_reference_digest(self, stale_reference_digest: str) -> int:
+        """Mark every still-fresh snapshot built on an outdated reference-stats digest as stale."""
         with self._lock:
             cur = self._conn.execute(
                 """
                 UPDATE feature_cache
                 SET invalidated = 1
-                WHERE contract_id = ?
-                  AND invalidated = 0
-                  AND (schema_version != ? OR transform_digest != ?)
+                WHERE invalidated = 0 AND reference_stats_digest = ?
                 """,
-                (contract_id, keep_schema_version, keep_transform_digest),
+                (stale_reference_digest,),
             )
             return int(cur.rowcount)
 
@@ -423,11 +519,103 @@ class MeshVault:
             "schema_version": row["schema_version"],
             "schema_fingerprint": row["schema_fingerprint"],
             "transform_digest": row["transform_digest"],
+            "reference_stats_digest": row["reference_stats_digest"],
+            "candidate_set_fingerprint": row["candidate_set_fingerprint"],
+            "region": row["region"],
             "as_of": row["as_of"],
             "payload": json.loads(row["payload_json"]),
             "created_epoch": float(row["created_epoch"]),
             "ttl_seconds": int(row["ttl_seconds"]),
             "invalidated": bool(row["invalidated"]),
+        }
+
+    # ---- Versioned Reference Statistics Registry ----
+
+    def put_reference_stats_version(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO reference_stats_registry (
+                    stats_key, contract_id, schema_version, region, stats_version,
+                    stats_digest, sample_size, source_note, stats_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["stats_key"],
+                    record["contract_id"],
+                    record["schema_version"],
+                    record["region"],
+                    int(record["stats_version"]),
+                    record["stats_digest"],
+                    int(record.get("sample_size", 0)),
+                    record.get("source_note", ""),
+                    json.dumps(record["stats"], ensure_ascii=False, sort_keys=True),
+                    record.get("created_at") or utc_now_iso(),
+                ),
+            )
+
+    def fetch_latest_reference_stats(
+        self,
+        stats_key: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM reference_stats_registry
+                WHERE stats_key = ?
+                ORDER BY stats_version DESC
+                LIMIT 1
+                """,
+                (stats_key,),
+            ).fetchone()
+            return self._row_to_reference_stats(row) if row else None
+
+    def fetch_reference_stats_version(
+        self, stats_key: str, stats_version: int
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM reference_stats_registry
+                WHERE stats_key = ? AND stats_version = ?
+                """,
+                (stats_key, int(stats_version)),
+            ).fetchone()
+            return self._row_to_reference_stats(row) if row else None
+
+    def list_reference_stats_versions(self, stats_key: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if stats_key is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM reference_stats_registry
+                    ORDER BY created_at DESC, stats_key ASC, stats_version DESC
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM reference_stats_registry
+                    WHERE stats_key = ?
+                    ORDER BY stats_version DESC
+                    """,
+                    (stats_key,),
+                ).fetchall()
+            return [self._row_to_reference_stats(r) for r in rows]
+
+    @staticmethod
+    def _row_to_reference_stats(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "stats_key": row["stats_key"],
+            "contract_id": row["contract_id"],
+            "schema_version": row["schema_version"],
+            "region": row["region"],
+            "stats_version": int(row["stats_version"]),
+            "stats_digest": row["stats_digest"],
+            "sample_size": int(row["sample_size"]),
+            "source_note": row["source_note"],
+            "stats": json.loads(row["stats_json"]),
+            "created_at": row["created_at"],
         }
 
     # ---- Timeout Cushion Switches & Static Fallback Catalog ----
@@ -596,10 +784,10 @@ class MeshVault:
                 """
                 INSERT OR REPLACE INTO lineage_vouchers (
                     voucher_id, captain_id, contract_id, schema_version,
-                    schema_fingerprint, transform_digest, cache_status,
-                    serving_mode, fallback_reason, top_skus_json,
-                    voucher_digest, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schema_fingerprint, transform_digest, reference_stats_digest,
+                    region, candidate_set_fingerprint, cache_status, serving_mode,
+                    fallback_reason, top_skus_json, voucher_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     voucher["voucher_id"],
@@ -608,6 +796,9 @@ class MeshVault:
                     voucher["schema_version"],
                     voucher["schema_fingerprint"],
                     voucher["transform_digest"],
+                    str(voucher.get("reference_stats_digest", "")),
+                    str(voucher.get("region", "")),
+                    str(voucher.get("candidate_set_fingerprint", "")),
                     voucher["cache_status"],
                     voucher["serving_mode"],
                     voucher.get("fallback_reason", ""),
@@ -621,8 +812,8 @@ class MeshVault:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT * FROM lineage_vouchers
-                ORDER BY created_at DESC, voucher_id DESC
+                SELECT *, rowid AS insertion_rowid FROM lineage_vouchers
+                ORDER BY insertion_rowid DESC
                 LIMIT ?
                 """,
                 (int(limit),),
@@ -635,12 +826,16 @@ class MeshVault:
                     "schema_version": r["schema_version"],
                     "schema_fingerprint": r["schema_fingerprint"],
                     "transform_digest": r["transform_digest"],
+                    "reference_stats_digest": r["reference_stats_digest"],
+                    "region": r["region"],
+                    "candidate_set_fingerprint": r["candidate_set_fingerprint"],
                     "cache_status": r["cache_status"],
                     "serving_mode": r["serving_mode"],
                     "fallback_reason": r["fallback_reason"],
                     "top_skus": json.loads(r["top_skus_json"]),
                     "voucher_digest": r["voucher_digest"],
                     "created_at": r["created_at"],
+                    "insertion_rowid": int(r["insertion_rowid"]),
                 }
                 for r in rows
             ]

@@ -13,6 +13,8 @@ class CachePolicy:
     ttl_seconds: int = 900
     reject_on_contract_change: bool = True
     reject_on_transform_change: bool = True
+    reject_on_reference_change: bool = True
+    reject_on_candidate_pool_change: bool = True
 
     def validate(self) -> None:
         if self.ttl_seconds <= 0:
@@ -33,6 +35,12 @@ class SnapshotFreshnessResult:
     expected_schema_version: str = ""
     stored_transform_digest: str = ""
     expected_transform_digest: str = ""
+    stored_reference_digest: str = ""
+    expected_reference_digest: str = ""
+    stored_candidate_fingerprint: str = ""
+    expected_candidate_fingerprint: str = ""
+    stored_region: str = ""
+    expected_region: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -47,6 +55,9 @@ class GuardedMatrixEnvelope:
     bundle: MigrationBundle
     age_seconds: float
     freshness: SnapshotFreshnessResult
+    candidate_set_fingerprint: str = ""
+    region: str = ""
+    reference_stats_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,4 +68,7 @@ class GuardedMatrixEnvelope:
             "bundle": self.bundle.to_dict(),
             "age_seconds": self.age_seconds,
             "freshness": self.freshness.to_dict(),
+            "candidate_set_fingerprint": self.candidate_set_fingerprint,
+            "region": self.region,
+            "reference_stats_digest": self.reference_stats_digest,
         }

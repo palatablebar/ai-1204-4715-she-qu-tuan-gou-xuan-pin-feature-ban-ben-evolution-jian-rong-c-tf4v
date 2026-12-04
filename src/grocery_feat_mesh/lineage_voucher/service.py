@@ -33,10 +33,22 @@ class LineageVoucherService:
         envelope: GuardedMatrixEnvelope | None = None,
         transform_digest: str = "",
         cache_status: str = "BYPASSED_ON_DEGRADE",
+        reference_stats_digest: str = "",
+        region: str = "",
+        candidate_set_fingerprint: str = "",
         voucher_id: str | None = None,
     ) -> LineageVoucher:
         resolved_td = envelope.bundle.transform_digest if envelope is not None else transform_digest
         resolved_cache = envelope.cache_status if envelope is not None else cache_status
+        resolved_ref = (
+            envelope.reference_stats_digest if envelope is not None else reference_stats_digest
+        )
+        resolved_cf = (
+            envelope.candidate_set_fingerprint
+            if envelope is not None
+            else candidate_set_fingerprint
+        )
+        resolved_region = envelope.region if envelope is not None else region
         top_skus = tuple(decision.top_sku_ids())
         vid = voucher_id or f"VCH-{uuid.uuid4().hex[:12].upper()}"
         created_at = utc_now_iso()
@@ -50,6 +62,9 @@ class LineageVoucherService:
             serving_mode=decision.serving_mode,
             fallback_reason=decision.reason if decision.degraded else "",
             top_skus=top_skus,
+            reference_stats_digest=resolved_ref,
+            region=resolved_region,
+            candidate_set_fingerprint=resolved_cf,
         )
         voucher = LineageVoucher(
             voucher_id=vid,
@@ -64,6 +79,9 @@ class LineageVoucherService:
             top_skus=top_skus,
             voucher_digest=digest,
             created_at=created_at,
+            reference_stats_digest=resolved_ref,
+            region=resolved_region,
+            candidate_set_fingerprint=resolved_cf,
         )
         self._vault.insert_lineage_voucher(voucher.to_dict())
         return voucher
@@ -82,6 +100,7 @@ class LineageVoucherService:
         active_contract: FeatureContractVersion,
         cushion_state: CushionState,
         known_contracts: Iterable[FeatureContractVersion] | None = None,
+        active_reference_digests: dict[tuple[str, str], str] | None = None,
         limit: int = 200,
     ) -> ReconciliationReport:
         vouchers = self.list_vouchers(limit=limit)
@@ -92,4 +111,5 @@ class LineageVoucherService:
             vouchers=vouchers,
             cache_entries=cache_entries,
             known_contracts=known_contracts,
+            active_reference_digests=active_reference_digests,
         )

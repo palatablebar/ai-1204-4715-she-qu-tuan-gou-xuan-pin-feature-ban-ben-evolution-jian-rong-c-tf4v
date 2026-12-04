@@ -97,6 +97,9 @@ class MigrationBundle:
     stats_by_field: dict[str, WelfordStats]
     missing_field_ratio: float
     total_backfilled_cells: int
+    reference_stats_digest: str = ""
+    reference_stats_version: int = 0
+    standardization_scope: str = "cohort_inline"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +112,9 @@ class MigrationBundle:
             "stats_by_field": {k: v.to_dict() for k, v in self.stats_by_field.items()},
             "missing_field_ratio": self.missing_field_ratio,
             "total_backfilled_cells": self.total_backfilled_cells,
+            "reference_stats_digest": self.reference_stats_digest,
+            "reference_stats_version": self.reference_stats_version,
+            "standardization_scope": self.standardization_scope,
         }
 
     @classmethod
@@ -134,4 +140,7 @@ class MigrationBundle:
             stats_by_field=stats,
             missing_field_ratio=float(raw.get("missing_field_ratio", 0.0)),
             total_backfilled_cells=int(raw.get("total_backfilled_cells", 0)),
+            reference_stats_digest=str(raw.get("reference_stats_digest", "")),
+            reference_stats_version=int(raw.get("reference_stats_version", 0)),
+            standardization_scope=str(raw.get("standardization_scope", "cohort_inline")),
         )

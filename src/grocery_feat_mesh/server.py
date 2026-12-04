@@ -94,7 +94,11 @@ def dispatch_request(
             )
             upgrade = runtime.catalog.upgrade_contract(req)
             td = runtime.migrator.compute_config_digest(runtime.active_transform_config)
-            invalidated = runtime.staleness.invalidate_stale_entries(upgrade.contract, td)
+            ref = runtime.migrator.get_active_reference_stats(upgrade.contract, "east_china")
+            ref_digest = str(ref["stats_digest"]) if ref is not None else None
+            invalidated = runtime.staleness.invalidate_stale_entries(
+                upgrade.contract, td, active_reference_digest=ref_digest
+            )
             return HTTPStatus.OK, {
                 "upgrade": upgrade.to_dict(),
                 "invalidated_cache_entries": invalidated,

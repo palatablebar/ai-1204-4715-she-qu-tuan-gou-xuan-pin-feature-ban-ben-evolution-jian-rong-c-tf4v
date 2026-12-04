@@ -11,6 +11,7 @@ from typing import Any
 
 from grocery_feat_mesh.contract_catalog.contracts import (
     ContractUpgradeRequest,
+    FeatureContractVersion,
     FeatureFieldSpec,
     OptimisticLockError,
     WindowOverlapError,
@@ -62,7 +63,7 @@ class FeatureMeshRuntime:
         self.vault = MeshVault(db_path)
         self.catalog = ContractCatalogService(self.vault)
         self.extractor = WindowExtractorService(self.vault)
-        self.migrator = TransformMigratorService()
+        self.migrator = TransformMigratorService(self.vault)
 
         cache_cfg = self.policy.get("cache_policy", {})
         self.staleness = StalenessGuardService(
@@ -71,6 +72,10 @@ class FeatureMeshRuntime:
                 ttl_seconds=int(cache_cfg.get("ttl_seconds", 900)),
                 reject_on_contract_change=bool(cache_cfg.get("reject_on_contract_change", True)),
                 reject_on_transform_change=bool(cache_cfg.get("reject_on_transform_change", True)),
+                reject_on_reference_change=bool(cache_cfg.get("reject_on_reference_change", True)),
+                reject_on_candidate_pool_change=bool(
+                    cache_cfg.get("reject_on_candidate_pool_change", True)
+                ),
             ),
         )
         self.ranker = RepurchaseRankService(
@@ -150,6 +155,49 @@ class FeatureMeshRuntime:
                 }
         return attrs
 
+    def _regional_reference_pool(self, region: str) -> list[str]:
+        """Stable regional SKU pool used to fit the persisted reference statistics.
+
+        Deliberately independent of any single request's candidate pool so that an
+        out-of-stock removal never re-anchors standardization for the whole board.
+        """
+        return sorted(
+            sku_id
+            for sku_id, meta in self.candidate_catalog.items()
+            if meta.region in {region, "all"}
+        )
+
+    def _ensure_reference_snapshot(
+        self,
+        contract: FeatureContractVersion,
+        region: str,
+        ts: str,
+    ) -> dict[str, Any]:
+        """Return the active persisted, versioned, region-scoped reference stats.
+
+        On first use for a (contract version, region), fit Welford statistics over
+        the stable regional pool and persist them as an immutable versioned snapshot
+        with a SHA-256 digest. Subsequent requests reuse the same snapshot regardless
+        of per-request candidate-pool changes.
+        """
+        existing = self.migrator.get_active_reference_stats(contract, region)
+        if existing is not None:
+            return existing
+        pool_skus = self._regional_reference_pool(region)
+        extracted = self.extractor.extract_captain_features(
+            captain_id="__reference_baseline__",
+            as_of=ts,
+            sku_ids=pool_skus,
+            sku_attributes=self._sku_attributes(pool_skus),
+        )
+        raw_rows = [row.to_raw_feature_map() for row in extracted.rows]
+        return self.migrator.ensure_region_reference_stats(
+            contract=contract,
+            region=region,
+            raw_rows=raw_rows,
+            source_note=f"regional_pool_fit:{region}",
+        )
+
     def recommend_captain(
         self,
         captain_id: str,
@@ -187,6 +235,17 @@ class FeatureMeshRuntime:
             ]
         )
 
+        # Cache key must distinguish both the exact candidate pool and the region;
+        # swapping pools (incl. one SKU out of stock) can no longer hit dirty rows.
+        candidate_fingerprint = self.migrator.compute_candidate_fingerprint(sku_list)
+
+        # Persisted, versioned, region-scoped reference statistics anchor scaling so
+        # removing one candidate leaves every survivor's z-score and rank unchanged.
+        reference_record = self._ensure_reference_snapshot(contract, region, ts)
+        reference_stats = self.migrator.reference_stats_from_record(reference_record)
+        reference_digest = str(reference_record["stats_digest"])
+        reference_version = int(reference_record["stats_version"])
+
         def _recompute():
             extracted = self.extractor.extract_captain_features(
                 captain_id=captain_id,
@@ -199,6 +258,9 @@ class FeatureMeshRuntime:
                 window_rows=extracted.rows,
                 contract=contract,
                 config=cfg,
+                reference_stats=reference_stats,
+                reference_stats_digest=reference_digest,
+                reference_stats_version=reference_version,
             )
 
         envelope = self.staleness.get_or_recompute_matrix(
@@ -208,6 +270,9 @@ class FeatureMeshRuntime:
             as_of=ts,
             recompute_fn=_recompute,
             now_epoch=now_epoch,
+            candidate_set_fingerprint=candidate_fingerprint,
+            region=region,
+            reference_stats_digest=reference_digest,
         )
         online_outcome = self.ranker.score_envelope(
             envelope=envelope,
@@ -236,6 +301,8 @@ class FeatureMeshRuntime:
             contract=contract,
             decision=decision,
             envelope=envelope,
+            region=region,
+            candidate_set_fingerprint=candidate_fingerprint,
         )
         return {
             "contract": {
@@ -250,6 +317,11 @@ class FeatureMeshRuntime:
                 "recomputed": envelope.recomputed,
                 "stale_reason": envelope.stale_reason,
                 "transform_digest": envelope.bundle.transform_digest,
+                "reference_stats_digest": envelope.reference_stats_digest,
+                "reference_stats_version": envelope.bundle.reference_stats_version,
+                "candidate_set_fingerprint": envelope.candidate_set_fingerprint,
+                "region": envelope.region,
+                "standardization_scope": envelope.bundle.standardization_scope,
             },
             "online_ranking": online_outcome.to_dict(),
             "decision": decision.to_dict(),
@@ -278,12 +350,30 @@ class FeatureMeshRuntime:
         upgrade_res = self.catalog.upgrade_contract(req)
         self.active_transform_config = t2
         t2_digest = self.migrator.compute_config_digest(t2)
-        invalidated = self.staleness.invalidate_stale_entries(upgrade_res.contract, t2_digest)
+        # New schema version -> invalidate every cache row built under v1; the
+        # reference digest is included when a v2 regional snapshot already exists.
+        v2_ref = self.migrator.get_active_reference_stats(upgrade_res.contract, "east_china")
+        v2_ref_digest = str(v2_ref["stats_digest"]) if v2_ref is not None else None
+        invalidated = self.staleness.invalidate_stale_entries(
+            upgrade_res.contract,
+            t2_digest,
+            active_reference_digest=v2_ref_digest,
+        )
         return {
             "upgrade": upgrade_res.to_dict(),
             "transform_digest": t2_digest,
             "invalidated_cache_entries": invalidated,
         }
+
+    def _active_reference_digests_by_region(self) -> dict[tuple[str, str], str]:
+        """Composite (schema_version, region) -> active reference digest mapping."""
+        digests: dict[tuple[str, str], str] = {}
+        for record in self.vault.list_reference_stats_versions():
+            key = (str(record["schema_version"]), str(record["region"]))
+            # list_* orders versions DESC, so the first occurrence is the active one.
+            if key not in digests:
+                digests[key] = str(record["stats_digest"])
+        return digests
 
     def run_audit(self, contract_id: str = DEFAULT_CONTRACT_ID, as_of: str | None = None) -> dict[str, Any]:
         ts = as_of or self.default_as_of
@@ -295,10 +385,12 @@ class FeatureMeshRuntime:
             active_contract=active,
             cushion_state=cushion_state,
             known_contracts=known,
+            active_reference_digests=self._active_reference_digests_by_region(),
         )
         return {
             "window_conflicts": overlaps.to_dict(),
             "cushion_state": cushion_state.to_dict(),
+            "reference_stats": self.vault.list_reference_stats_versions(),
             "reconciliation": reconcile.to_dict(),
         }
 

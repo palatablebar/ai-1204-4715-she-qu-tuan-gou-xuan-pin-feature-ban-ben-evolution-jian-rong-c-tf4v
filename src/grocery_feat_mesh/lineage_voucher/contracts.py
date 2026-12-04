@@ -20,6 +20,10 @@ class LineageVoucher:
     top_skus: tuple[str, ...]
     voucher_digest: str
     created_at: str
+    reference_stats_digest: str = ""
+    region: str = ""
+    candidate_set_fingerprint: str = ""
+    insertion_rowid: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,6 +33,9 @@ class LineageVoucher:
             "schema_version": self.schema_version,
             "schema_fingerprint": self.schema_fingerprint,
             "transform_digest": self.transform_digest,
+            "reference_stats_digest": self.reference_stats_digest,
+            "region": self.region,
+            "candidate_set_fingerprint": self.candidate_set_fingerprint,
             "cache_status": self.cache_status,
             "serving_mode": self.serving_mode,
             "fallback_reason": self.fallback_reason,
@@ -52,6 +59,10 @@ class LineageVoucher:
             top_skus=tuple(str(x) for x in rec.get("top_skus", ())),
             voucher_digest=str(rec["voucher_digest"]),
             created_at=str(rec.get("created_at", "")),
+            reference_stats_digest=str(rec.get("reference_stats_digest", "")),
+            region=str(rec.get("region", "")),
+            candidate_set_fingerprint=str(rec.get("candidate_set_fingerprint", "")),
+            insertion_rowid=int(rec.get("insertion_rowid", 0)),
         )
 
 
@@ -76,6 +87,9 @@ class ReconciliationReport:
     total_cache_entries_checked: int
     consistent: bool
     degraded_voucher_count: int
+    active_reference_stats_digest: str = ""
+    reference_drift_voucher_count: int = 0
+    stale_reference_cache_entry_count: int = 0
     version_distribution: dict[str, int] = field(default_factory=dict)
     anomalies: tuple[ReconciliationAnomaly, ...] = field(default_factory=tuple)
 
@@ -89,6 +103,9 @@ class ReconciliationReport:
             "total_cache_entries_checked": self.total_cache_entries_checked,
             "consistent": self.consistent,
             "degraded_voucher_count": self.degraded_voucher_count,
+            "active_reference_stats_digest": self.active_reference_stats_digest,
+            "reference_drift_voucher_count": self.reference_drift_voucher_count,
+            "stale_reference_cache_entry_count": self.stale_reference_cache_entry_count,
             "version_distribution": dict(self.version_distribution),
             "anomalies": [a.to_dict() for a in self.anomalies],
         }

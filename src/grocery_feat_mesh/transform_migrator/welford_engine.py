@@ -21,6 +21,44 @@ def compute_transform_digest(config: TransformConfig) -> str:
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+def compute_reference_stats_digest(
+    stats_by_field: Mapping[str, WelfordStats],
+    region: str = "",
+) -> str:
+    """Stable SHA-256 fingerprint of a persisted reference-stats snapshot.
+
+    Any change to the versioned reference statistics changes this digest, which in
+    turn invalidates every cached feature matrix built against the old snapshot.
+    """
+    canonical = {
+        "region": str(region),
+        "fields": {
+            name: {
+                "field_name": stats.field_name,
+                "count": stats.count,
+                "mean": float(stats.mean),
+                "variance": float(stats.variance),
+                "std": float(stats.std),
+                "zero_variance_guarded": bool(stats.zero_variance_guarded),
+            }
+            for name, stats in sorted(stats_by_field.items())
+        },
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def compute_candidate_set_fingerprint(sku_ids: Iterable[str]) -> str:
+    """Deterministic fingerprint of the exact candidate SKU pool of one request.
+
+    Pool swaps (adding/removing/replacing a candidate, including one SKU going out
+    of stock) therefore produce a different cache key instead of a dirty hit.
+    """
+    ordered = sorted(str(sku_id) for sku_id in sku_ids)
+    encoded = json.dumps(ordered, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
 def welford_online_stats(
     field_name: str,
     values: Iterable[float],
@@ -123,8 +161,16 @@ def migrate_and_standardize_cohort(
     contract: FeatureContractVersion,
     config: TransformConfig,
     reference_stats: Mapping[str, WelfordStats] | None = None,
+    reference_stats_digest: str = "",
+    reference_stats_version: int = 0,
 ) -> MigrationBundle:
-    """Migrate a captain's candidate SKU rows to contract schema and Welford-standardize."""
+    """Migrate a captain's candidate SKU rows to contract schema and Welford-standardize.
+
+    When ``reference_stats`` is supplied, scaling is anchored to the *persisted*
+    versioned reference snapshot rather than recomputed inside the current
+    candidate cohort. Removing one out-of-stock SKU then leaves the z-scores (and
+    hence the relative ranking) of every surviving SKU bit-for-bit unchanged.
+    """
     digest = compute_transform_digest(config)
     projected_items: list[tuple[str, dict[str, float], tuple[str, ...]]] = []
     total_cells = 0
@@ -136,11 +182,15 @@ def migrate_and_standardize_cohort(
         total_cells += len(contract.fields)
         total_backfilled += len(backfilled)
 
+    persisted_reference = bool(reference_stats)
     stats_by_field: dict[str, WelfordStats] = {}
     for spec in contract.fields:
-        if reference_stats and spec.name in reference_stats:
+        if persisted_reference and spec.name in reference_stats:
             stats_by_field[spec.name] = reference_stats[spec.name]
         else:
+            # Fallback retained for standalone/offline use without a registered
+            # reference snapshot; the online recommendation path always supplies
+            # persisted versioned reference statistics.
             col_vals = [proj[spec.name] for _, proj, _ in projected_items]
             stats_by_field[spec.name] = welford_online_stats(
                 spec.name,
@@ -173,6 +223,8 @@ def migrate_and_standardize_cohort(
         )
 
     missing_ratio = round(total_backfilled / total_cells, 6) if total_cells > 0 else 0.0
+    scope = "persisted_reference" if persisted_reference else "cohort_inline"
+    resolved_digest = reference_stats_digest if persisted_reference else ""
     return MigrationBundle(
         captain_id=captain_id,
         contract_id=contract.contract_id,
@@ -183,4 +235,7 @@ def migrate_and_standardize_cohort(
         stats_by_field=stats_by_field,
         missing_field_ratio=missing_ratio,
         total_backfilled_cells=total_backfilled,
+        reference_stats_digest=resolved_digest,
+        reference_stats_version=reference_stats_version if persisted_reference else 0,
+        standardization_scope=scope,
     )

@@ -4,7 +4,9 @@
   "cache_policy": {
     "ttl_seconds": 900,
     "reject_on_contract_change": true,
-    "reject_on_transform_change": true
+    "reject_on_transform_change": true,
+    "reject_on_reference_change": true,
+    "reject_on_candidate_pool_change": true
   },
   "transform_policy": {
     "clip_zscore": 6.0,
